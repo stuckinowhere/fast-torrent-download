@@ -121,7 +121,15 @@ internal static class LiveTransferCheck
                     await viewModel.RefreshAsync();
                 }
                 Require((await File.ReadAllBytesAsync(downloadedPath)).SequenceEqual(data), "The completed transfer is corrupt.");
-                Require(viewModel.Notification?.Message.StartsWith("Completed") == true, "The completion notification is missing.");
+                // The row leaves the queue when the torrent is removed; the completion is queued a moment later, once the
+                // removal has been saved, and the window's next refresh announces it.
+                for (var wait = 0; wait < 40 && viewModel.Notification?.Message.StartsWith("Completed") != true; wait++)
+                {
+                    await Task.Delay(50);
+                    await viewModel.RefreshAsync();
+                }
+
+                Require(viewModel.Notification?.Message.StartsWith("Completed") == true, $"The completion notification is missing: {viewModel.Notification?.Message ?? "none"}.");
             }
             else
             {
