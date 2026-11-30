@@ -17,13 +17,21 @@ internal static class UpdaterScriptCheck
             using var gone = Process.Start(new ProcessStartInfo("cmd.exe", "/c exit") { CreateNoWindow = true, UseShellExecute = false })!;
             await gone.WaitForExitAsync();
 
-            // 1. The executable is in use for two seconds, then free: the update waits and is applied.
+            // 1. The executable is in use until the script has reported a failed attempt, then free: the update waits and is applied.
             var first = Prepare(Path.Combine(root, "first"));
             int exit;
             using (var busy = new FileStream(first.Executable, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                var run = RunScriptAsync(first, gone.Id, unlockSeconds: 30);
-                await Task.Delay(2000);
+                var run = RunScriptAsync(first, gone.Id, unlockSeconds: 60);
+                // Released on the script's own report, not after a fixed delay: PowerShell can take seconds to start.
+                var firstLog = Path.Combine(first.Work, "apply-update.log");
+                var waited = Stopwatch.StartNew();
+                while (!(File.Exists(firstLog) && ReadShared(firstLog).Contains("Not applied yet:")))
+                {
+                    Require(waited.Elapsed < TimeSpan.FromSeconds(50) && !run.IsCompleted, "The script never reported that the executable was in use.");
+                    await Task.Delay(100);
+                }
+
                 Require(!File.Exists(Path.Combine(first.Install, "new.txt")), "Nothing may be copied while the executable is in use.");
                 busy.Dispose();
                 exit = await run;
@@ -83,6 +91,21 @@ internal static class UpdaterScriptCheck
         })!;
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
         return process.ExitCode;
+    }
+
+    // The script may be appending to its log at the same moment.
+    private static string ReadShared(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
+        }
+        catch (IOException)
+        {
+            return string.Empty;
+        }
     }
 
     private static void Require(bool condition, string message)
