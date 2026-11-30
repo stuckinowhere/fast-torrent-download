@@ -42,6 +42,19 @@ if (args.Contains("--telegram-live"))
     // Manual: sends one real completion alert to the bot saved in the installed profile.
     return await TelegramLiveCheck.RunAsync();
 }
+if (Array.IndexOf(args, "--stress-live") is var liveIndex and >= 0)
+{
+    // Repeats the two live loopback transfers (pause, removal, completion) to flush out timing-dependent failures.
+    var rounds = int.TryParse(args.ElementAtOrDefault(liveIndex + 1), out var parsed) ? parsed : 20;
+    for (var round = 1; round <= rounds; round++)
+    {
+        await LiveTransferCheck.RunAsync(complete: false);
+        await LiveTransferCheck.RunAsync(complete: true);
+    }
+
+    Console.WriteLine($"PASS {rounds} live transfer stress rounds");
+    return 0;
+}
 if (Array.IndexOf(args, "--stress-skipped") is var skippedIndex and >= 0)
 {
     // Repeats the deselected-file transfers (hidden data, move, late selection) to flush out timing-dependent failures.
@@ -469,7 +482,8 @@ await SilentSeederCheck.RunAsync();
 await SparseFileCheck.RunAsync();
 await TelegramCheck.RunAsync();
 await SkippedFilesCheck.RunAsync();
-passed += 10;
+await UpdaterScriptCheck.RunAsync();
+passed += 11;
 await CheckCompletedRemovalAsync(selectedOnly: true);
 await CheckCompletedRemovalAsync(selectedOnly: false);
 await CheckCompletedRemovalAsync(selectedOnly: true, manualRemoval: true);

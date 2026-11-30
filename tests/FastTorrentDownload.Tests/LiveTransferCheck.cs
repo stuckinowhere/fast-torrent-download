@@ -42,7 +42,12 @@ internal static class LiveTransferCheck
             await File.WriteAllBytesAsync(source, encoded.Encode());
             var seedFolder = Path.Combine(root, "seed");
             Directory.CreateDirectory(seedFolder);
-            await File.WriteAllBytesAsync(Path.Combine(seedFolder, "loopback.bin"), data);
+            // Rate limits do not apply on loopback, so a full seed finishes the transfer within a second. For the
+            // manual-removal run the seed holds only the first half: the download can never complete on its own,
+            // and Remove is tested instead of the automatic completion racing it.
+            var seedData = data.ToArray();
+            if (!complete) Array.Clear(seedData, seedData.Length / 2, seedData.Length - seedData.Length / 2);
+            await File.WriteAllBytesAsync(Path.Combine(seedFolder, "loopback.bin"), seedData);
             using var port = new TcpListener(IPAddress.Loopback, 0);
             port.Start();
             var seedPort = ((IPEndPoint)port.LocalEndpoint).Port;
@@ -54,7 +59,7 @@ internal static class LiveTransferCheck
                 AllowDht = false, AllowPeerExchange = false, CreateContainingDirectory = false
             }.ToSettings());
             await seed.HashCheckAsync(autoStart: true);
-            await UntilAsync(() => seed.State == TorrentState.Seeding);
+            await UntilAsync(() => complete ? seed.State == TorrentState.Seeding : seed.State == TorrentState.Downloading && seed.PartialProgress >= 49);
 
             var paths = new AppPaths(Path.Combine(root, "download-state"));
             paths.EnsureDirectories();
@@ -100,17 +105,36 @@ internal static class LiveTransferCheck
             await manager.AddPeerAsync(new PeerInfo(new Uri($"ipv4://127.0.0.1:{seedPort}")));
             if (complete)
             {
+                var finishing = Stopwatch.StartNew();
                 while (viewModel.Torrents.Count > 0)
                 {
-                    await Task.Delay(50, timeout.Token);
+                    if (finishing.Elapsed > TimeSpan.FromSeconds(20))
+                    {
+                        var peers = await manager.GetPeersAsync();
+                        var stuck = viewModel.Torrents.Single();
+                        throw new InvalidOperationException($"The completed torrent did not leave the queue: mgrState={manager.State}, progress={manager.PartialProgress:0.0}, " +
+                            $"peers={peers.Count(peer => peer.IsConnected)}, rowState={stuck.State}, rowOp={stuck.Operation}, rowBusy={stuck.IsBusy}, " +
+                            $"activity={string.Join(" | ", viewModel.Activity.Take(3).Select(entry => entry.Message))}");
+                    }
+
+                    await Task.Delay(50);
                     await viewModel.RefreshAsync();
                 }
                 Require((await File.ReadAllBytesAsync(downloadedPath)).SequenceEqual(data), "The completed transfer is corrupt.");
-                Require(viewModel.Notification?.Message.StartsWith("Completed") == true, "The completion notification is missing.");
+                // The row leaves the queue when the torrent is removed; the completion is queued a moment later, once the
+                // removal has been saved, and the window's next refresh announces it.
+                for (var wait = 0; wait < 40 && viewModel.Notification?.Message.StartsWith("Completed") != true; wait++)
+                {
+                    await Task.Delay(50);
+                    await viewModel.RefreshAsync();
+                }
+
+                Require(viewModel.Notification?.Message.StartsWith("Completed") == true, $"The completion notification is missing: {viewModel.Notification?.Message ?? "none"}.");
             }
             else
             {
                 await UntilAsync(() => TorrentEngineService.GetSelectedBytes(manager).Verified >= pieceLength * 2);
+                Require(manager.PartialProgress < 100, "The transfer completed before the manual removal could be tested.");
                 await viewModel.RefreshAsync(waitForPending: true);
                 watch.Restart();
                 var removal = viewModel.RemoveSelectedAsync();
@@ -186,6 +210,10 @@ internal static class LiveTransferCheck
     {
         CacheDirectory = cache, DhtEndPoint = null, AllowLocalPeerDiscovery = false, AllowPortForwarding = false,
         MaximumDownloadRate = downloadLimit,
+        // MonoTorrent 3.0.3 waits 10 s, then 30 s, before redialling a peer whose connection attempt failed. After the
+        // pause the single seed is redialled while the old connection is still closing, and that first attempt can
+        // fail; with one peer and a test budget of seconds the default delays read as a hang.
+        ConnectionRetryDelays = [TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2)],
         ListenEndPoints = listenPort is { } port ? new Dictionary<string, IPEndPoint> { ["ipv4"] = new(IPAddress.Loopback, port) } : new()
     }.ToSettings();
 
